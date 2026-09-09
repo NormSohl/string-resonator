@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- Multi-String Resonator v2026-06-25o -->
+<!-- Multi-String Resonator v2026-09-09a -->
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -236,7 +236,7 @@ canvas#master-scope { width: 100%; height: 100%; display: block; border-radius: 
         <div class="master-knob-val" id="val-gain" style="color:#e8920a">57%</div>
         <div class="master-knob-lbl">OUTPUT</div>
       </div>
-      <div id="panel-credits">6× COMB<br>FILTER<br>PARALLEL<br><br>WEB AUDIO<br><br>v2026-06-25o</div>
+      <div id="panel-credits">6× RINGS<br>STRINGS<br>WORKLET<br><br>WEB AUDIO<br><br>v2026-09-09a</div>
     </div>
   </div>
 
@@ -287,23 +287,190 @@ function hzToNote(hz) {
 }
 function fmtDamp(v) { return v>=1000 ? (v/1000).toFixed(1)+'k' : Math.round(v)+''; }
 
+// ── AudioWorklet DSP ─────────────────────────────────────────────────────────
+// Rings-inspired Karplus-Strong with Hermite delay, allpass dispersion,
+// 3-tap FIR damping, SVF lowpass, and RT60-normalised per-cycle gain.
+const WORKLET_CODE = `
+'use strict';
+
+class DelayLine {
+  constructor(maxLen) {
+    const n = 1 << Math.ceil(Math.log2(Math.max(maxLen + 8, 64)));
+    this.buf = new Float32Array(n);
+    this.mask = n - 1;
+    this.wpos = 0;
+  }
+  write(x) {
+    this.buf[this.wpos & this.mask] = x;
+    this.wpos = (this.wpos + 1) & this.mask;
+  }
+  // Hermite cubic read (requires d >= 2 for 4 valid past samples)
+  read(d) {
+    const fi = d | 0;
+    const fr = d - fi;
+    const p = this.wpos;
+    const m = this.mask;
+    const y0 = this.buf[(p - fi + 1) & m];
+    const y1 = this.buf[(p - fi    ) & m];
+    const y2 = this.buf[(p - fi - 1) & m];
+    const y3 = this.buf[(p - fi - 2) & m];
+    const c1 = (y2 - y0) * 0.5;
+    const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    return y1 + fr * (c1 + fr * (c2 + fr * c3));
+  }
+  // Linear read for short allpass delays
+  readLinear(d) {
+    const fi = d | 0;
+    const fr = d - fi;
+    const p = this.wpos;
+    const m = this.mask;
+    return this.buf[(p - fi) & m] * (1 - fr) + this.buf[(p - fi - 1) & m] * fr;
+  }
+}
+
+class KSString {
+  constructor(sr, params) {
+    this.sr = sr;
+    this.active = false;
+    this.wetGain = 0;
+    const maxDelay = Math.ceil(sr / 20) + 16;
+    this.dl = new DelayLine(maxDelay);
+    this.apDl = new DelayLine(Math.ceil(maxDelay * 0.12) + 8);
+    this.firX1 = 0; this.firX2 = 0;
+    this.dcX1 = 0; this.dcY1 = 0;
+    this.dcPole = 1.0 - 20.0 / sr;
+    this.svfLp = 0; this.svfBp = 0;
+    this.update(params);
+  }
+
+  update(p) {
+    this.active  = p.active;
+    this.wetGain = p.active ? p.wetGain : 0;
+    const sr         = this.sr;
+    const pitch      = p.pitch;
+    const damping    = Math.max(0, Math.min(1, p.decay));
+    const brightness = Math.max(0, Math.min(1, p.brightness));
+    const dispersion = Math.max(0, Math.min(1, p.dispersion));
+
+    this.delaySamples = sr / pitch;
+
+    // RT60-normalised per-cycle gain (Mutable Instruments Rings method)
+    const lf  = damping * (2.0 - damping);
+    const rt60 = 0.07 * Math.pow(2, lf * 8) * sr;
+    this.dampingCoeff = Math.pow(2, Math.max(-10.0 * this.delaySamples / rt60, -127.0));
+
+    this.brightness = brightness;
+
+    // SVF lowpass cutoff (Rings formula: semitones above fundamental)
+    const semi = 24 + damping * damping * 48 + brightness * brightness * 24;
+    const svfHz = Math.min(pitch * Math.pow(2, semi / 12), sr * 0.45);
+    this.svfF = Math.min(2.0 * Math.sin(Math.PI * svfHz / sr), 1.8);
+    this.svfQ = Math.SQRT2;
+
+    // Schroeder allpass for dispersion/inharmonicity
+    this.apDelay = Math.max(2, this.delaySamples * 0.05);
+    this.apGain  = dispersion * 0.55;
+  }
+
+  processSample(input) {
+    // Hermite read from main delay
+    const s = this.dl.read(this.delaySamples);
+
+    // Schroeder allpass (dispersion)
+    const apR = this.apDl.readLinear(this.apDelay);
+    const w   = s + this.apGain * apR;
+    this.apDl.write(w);
+    const sd  = apR - this.apGain * w;
+
+    // Inject input (only when active)
+    const inp = sd + (this.active ? input : 0);
+
+    // DC blocker
+    const dcY = inp - this.dcX1 + this.dcPole * this.dcY1;
+    this.dcX1 = inp; this.dcY1 = dcY;
+
+    // 3-tap FIR damping filter (Rings)
+    const h0  = (1.0 + this.brightness) * 0.5;
+    const h1  = (1.0 - this.brightness) * 0.25;
+    const fir = this.dampingCoeff * (h0 * this.firX1 + h1 * (dcY + this.firX2));
+    this.firX2 = this.firX1; this.firX1 = dcY;
+
+    // SVF lowpass
+    this.svfLp += this.svfBp * this.svfF;
+    this.svfBp += (fir - this.svfBp * this.svfQ - this.svfLp) * this.svfF;
+    const out = this.svfLp;
+
+    this.dl.write(out);
+    return out;
+  }
+
+  pluck(amplitude) {
+    const len = Math.ceil(this.delaySamples);
+    for (let i = 0; i < len; i++) {
+      this.dl.write((Math.random() * 2 - 1) * amplitude * Math.exp(-4 * i / len));
+    }
+    this.firX1 = 0; this.firX2 = 0;
+    this.svfLp = 0; this.svfBp = 0;
+  }
+}
+
+class MultiStringProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ksStrings = [];
+    this.port.onmessage = ({ data: d }) => {
+      if (d.type === 'update') {
+        d.params.forEach((p, i) => {
+          if (!this.ksStrings[i]) this.ksStrings[i] = new KSString(sampleRate, p);
+          else                    this.ksStrings[i].update(p);
+        });
+      } else if (d.type === 'pluck') {
+        d.indices.forEach(i => { if (this.ksStrings[i]) this.ksStrings[i].pluck(0.4); });
+      }
+    };
+  }
+
+  process(inputs, outputs) {
+    const inCh  = inputs[0] && inputs[0][0] ? inputs[0][0] : null;
+    const mixOut = outputs[0][0];
+    const N = mixOut.length;
+
+    for (let n = 0; n < N; n++) {
+      const x = inCh ? inCh[n] : 0;
+      let mix = 0;
+      for (let i = 0; i < this.ksStrings.length; i++) {
+        const ks = this.ksStrings[i];
+        if (!ks) continue;
+        const y = ks.processSample(x);
+        if (outputs[i + 1] && outputs[i + 1][0]) outputs[i + 1][0][n] = y;
+        mix += y * ks.wetGain;
+      }
+      mixOut[n] = mix;
+    }
+    return true;
+  }
+}
+
+registerProcessor('multi-string', MultiStringProcessor);
+`;
+
 // Strings tuned to prime harmonics of A1=55Hz (harmonics 1,3,5,7,11,13).
-// All share a common fundamental so they form a just-intonation harmonic
-// series chord. Damping at ~10× each fundamental for sitar-like brightness.
+// decay = Rings-style damping (0=infinite, 1=very short). 0.25 ≈ 0.8s RT60.
 const strings = [
-  {pitch:55.000,  decay:0.800, damping:550,  active:true},  // 1×A1  root
-  {pitch:165.000, decay:0.800, damping:1650, active:true}, // 3×A1  fifth (just)
-  {pitch:275.000, decay:0.800, damping:2750, active:true}, // 5×A1  major third (just, -14¢)
-  {pitch:385.000, decay:0.800, damping:3850, active:true}, // 7×A1  blue seventh (-31¢)
-  {pitch:605.000, decay:0.800, damping:6000, active:true}, // 11×A1 undecimal tritone (-49¢)
-  {pitch:715.000, decay:0.800, damping:7000, active:true}, // 13×A1 neutral sixth (+41¢)
+  {pitch:55.000,  decay:0.25, brightness:0.65, dispersion:0.25, active:true},  // 1×A1  root
+  {pitch:165.000, decay:0.25, brightness:0.65, dispersion:0.25, active:true},  // 3×A1  fifth
+  {pitch:275.000, decay:0.25, brightness:0.65, dispersion:0.25, active:true},  // 5×A1  major third
+  {pitch:385.000, decay:0.25, brightness:0.65, dispersion:0.25, active:true},  // 7×A1  blue seventh
+  {pitch:605.000, decay:0.25, brightness:0.65, dispersion:0.25, active:true},  // 11×A1 tritone
+  {pitch:715.000, decay:0.25, brightness:0.65, dispersion:0.25, active:true},  // 13×A1 neutral sixth
 ];
 let masterWet  = 0.75;
 let masterGain = 1.10;
 
 // Audio nodes
 let audioCtx=null, micStream=null, rmsTimer=null, scopeRAF=null;
-let masterGainNode=null, dryGainNode=null, masterAnalyser=null, inputTrim=null;
+let masterGainNode=null, dryGainNode=null, masterAnalyser=null, inputTrim=null, workletNode=null;
 let masterCompressor=null;
 let inputGateNode=null;
 let micMuted = false;
@@ -401,9 +568,9 @@ function buildUI() {
     kg.className = 'knobs-group';
 
     const knobDefs = [
-      {key:'pitch',   min:30,  max:900,  step:0.1,  label:'PITCH', fmt:v=>hzToNote(v)},
-      {key:'decay',   min:0.5, max:0.999,step:0.001,label:'DECAY', fmt:v=>v.toFixed(3)},
-      {key:'damping', min:200, max:8000, step:10,   label:'DAMP',  fmt:v=>fmtDamp(v)},
+      {key:'pitch',      min:30,  max:900, step:0.1,  label:'PITCH',  fmt:v=>hzToNote(v)},
+      {key:'decay',      min:0.02,max:0.92,step:0.01, label:'DECAY',  fmt:v=>v.toFixed(2)},
+      {key:'brightness', min:0,   max:1,   step:0.01, label:'BRIGHT', fmt:v=>Math.round(v*100)+'%'},
     ];
 
     knobDefs.forEach(def => {
@@ -496,15 +663,20 @@ function activeWetGain() {
 }
 
 function syncAudioParams() {
-  if (!audioCtx || !perString.length) return;
-  const now = audioCtx.currentTime;
+  if (!audioCtx || !workletNode) return;
   const wg = activeWetGain();
-  strings.forEach((s,i) => {
-    perString[i].delay.delayTime.setTargetAtTime(1/s.pitch, now, 0.015);
-    perString[i].feedback.gain.setTargetAtTime(s.active?s.decay:0, now, 0.015);
-    perString[i].damper.frequency.setTargetAtTime(s.damping, now, 0.015);
-    perString[i].wetGain.gain.setTargetAtTime(s.active?wg:0, now, 0.015);
+  workletNode.port.postMessage({
+    type:   'update',
+    params: strings.map(s => ({
+      pitch:      s.pitch,
+      decay:      s.decay,
+      brightness: s.brightness,
+      dispersion: s.dispersion,
+      active:     s.active,
+      wetGain:    wg,
+    })),
   });
+  const now = audioCtx.currentTime;
   if (masterGainNode) masterGainNode.gain.setTargetAtTime(masterGain, now, 0.015);
   if (dryGainNode)    dryGainNode.gain.setTargetAtTime(0, now, 0.015);
 }
@@ -611,52 +783,38 @@ async function toggleAudio() {
     inputTrim.gain.value = 0.15;
     inputGateNode.connect(inputTrim);
 
-    perString.length=0;
-    for (let i=0;i<6;i++) {
-      const s=strings[i];
-
-      const delay=audioCtx.createDelay(2.0); delay.delayTime.value=1/s.pitch;
-
-      // Pre-filter: bandpass at each string's fundamental so only energy near
-      // that pitch enters the comb filter. Without this the comb filter's many
-      // harmonic peaks respond to almost any voice pitch.
-      const inputFilter = audioCtx.createBiquadFilter();
-      inputFilter.type = 'bandpass';
-      inputFilter.frequency.value = s.pitch;
-      inputFilter.Q.value = 8;
-
-      // DC blocking highpass — prevents DC offset from accumulating in the
-      // feedback loop and walking the operating point off-center.
-      const dcBlock = audioCtx.createBiquadFilter();
-      dcBlock.type = 'highpass';
-      dcBlock.frequency.value = 20;
-      dcBlock.Q.value = 0.707;
-
-      const damper=audioCtx.createBiquadFilter(); damper.type='lowpass'; damper.frequency.value=s.damping; damper.Q.value=0.707;
-
-      const feedback=audioCtx.createGain(); feedback.gain.value = s.active ? s.decay : 0;
-      const wetGain=audioCtx.createGain(); wetGain.gain.value=s.active?activeWetGain():0;
-
-      // Comb filter loop: inputFilter → delay → dcBlock → damper → feedback → delay
-      inputTrim.connect(inputFilter);
-      inputFilter.connect(delay);
-      delay.connect(dcBlock);
-      dcBlock.connect(damper);
-      damper.connect(feedback);
-      feedback.connect(delay);
-
-      damper.connect(wetGain);
-      wetGain.connect(masterGainNode);
-
-      const an=audioCtx.createAnalyser(); an.fftSize=512;
-      damper.connect(an); strAnalysers[i]=an;
-
-      perString.push({delay, inputFilter, dcBlock, damper, feedback, wetGain});
+    // Load Rings-inspired AudioWorklet from inline blob (no server needed)
+    {
+      const wBlob = new Blob([WORKLET_CODE], {type: 'application/javascript'});
+      const wUrl  = URL.createObjectURL(wBlob);
+      await audioCtx.audioWorklet.addModule(wUrl);
+      URL.revokeObjectURL(wUrl);
     }
 
-    // RMS LEDs + anti-runaway watchdog
-    const inBuf = new Uint8Array(inAnalyser.fftSize);
-    const strBufs=Array.from({length:6},(_,i)=>new Float32Array(strAnalysers[i].fftSize));
+    workletNode = new AudioWorkletNode(audioCtx, 'multi-string', {
+      numberOfInputs:    1,
+      numberOfOutputs:   7,
+      outputChannelCount:[1,1,1,1,1,1,1],
+    });
+
+    // Route: inputTrim → worklet (input 0) → masterGainNode (mix output 0)
+    inputTrim.connect(workletNode);
+    workletNode.connect(masterGainNode, 0);
+
+    // Connect individual string tap outputs (1-6) to analysers for scopes/LEDs
+    for (let i = 0; i < 6; i++) {
+      const an = audioCtx.createAnalyser();
+      an.fftSize = 512;
+      workletNode.connect(an, i + 1);
+      strAnalysers[i] = an;
+    }
+
+    // Send initial string parameters to worklet
+    syncAudioParams();
+
+    // RMS LEDs
+    const inBuf  = new Uint8Array(inAnalyser.fftSize);
+    const strBufs = Array.from({length:6}, (_,i) => new Float32Array(strAnalysers[i].fftSize));
 
     // Gate starts closed; the RMS loop opens it when real signal is detected.
     prevInputPresent = false;
@@ -719,7 +877,7 @@ function stopAudio() {
   stopScopes();
   micStream?.getTracks().forEach(t=>t.stop()); micStream=null;
   audioCtx?.close(); audioCtx=null;
-  masterGainNode=null; dryGainNode=null; masterAnalyser=null; masterCompressor=null; inputGateNode=null; inAnalyser=null; inputTrim=null;
+  masterGainNode=null; dryGainNode=null; masterAnalyser=null; masterCompressor=null; inputGateNode=null; inAnalyser=null; inputTrim=null; workletNode=null;
   document.getElementById('input-picker-wrap').style.display = 'none';
   document.getElementById('input-picker-label').textContent = 'IN';
   document.getElementById('sweep-btn').style.display = 'none';
@@ -729,7 +887,6 @@ function stopAudio() {
   micMuted = false;
   const mmb = document.getElementById('mic-mute-btn');
   mmb.style.display = 'none'; mmb.textContent = 'MIC ON'; mmb.classList.remove('muted');
-  perString.length=0;
   for(let i=0;i<6;i++) strAnalysers[i]=null;
   const btn=document.getElementById('engage-btn');
   btn.textContent='▶ ENGAGE'; btn.style.borderColor=AMBER;
@@ -809,25 +966,14 @@ function stopFileAudio() {
   if (btn) { btn.textContent = '▶ FILE'; btn.classList.remove('playing'); }
 }
 
-// ── Pluck — injects a short noise burst directly into each active string's
-//    delay line. The burst is too brief to be audible as a tone; only the
-//    string's resonant decay is heard.
+// ── Pluck — injects noise directly into each active string's delay line via
+//    the worklet port. Only the resonant decay is heard (burst is internal).
 function runTestSweep() {
-  if (!audioCtx || !perString.length) return;
-
-  const pluckMs = 30;
-  const bufLen  = Math.ceil(audioCtx.sampleRate * pluckMs / 1000);
-  const buf     = audioCtx.createBuffer(1, bufLen, audioCtx.sampleRate);
-  const data    = buf.getChannelData(0);
-  for (let k = 0; k < bufLen; k++) {
-    // Exponential decay envelope on white noise
-    data[k] = (Math.random() * 2 - 1) * 0.5 * Math.exp(-k / (bufLen * 0.4));
-  }
-
-  const src = audioCtx.createBufferSource();
-  src.buffer = buf;
-  perString.forEach((s, i) => { if (strings[i].active) src.connect(s.delay); });
-  src.start(audioCtx.currentTime + 0.02);
+  if (!audioCtx || !workletNode) return;
+  workletNode.port.postMessage({
+    type:    'pluck',
+    indices: strings.map((s, i) => s.active ? i : -1).filter(i => i >= 0),
+  });
 }
 
 // ── Scope drawing ─────────────────────────────────────────────────────────────
